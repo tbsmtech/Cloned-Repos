@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+from yarl import URL
+
+from crawlee._utils.robots import RobotsTxtFile
+
+
+async def test_extract_same_host_sitemaps_urls() -> None:
+    """Sitemap entries on the same host as the robots.txt are returned."""
+    content = 'User-agent: *\nSitemap: http://example.com/sitemap_1.xml\nSitemap: http://example.com/sitemap_2.xml\n'
+    robots = await RobotsTxtFile.from_content('http://example.com/robots.txt', content)
+    assert set(robots.get_sitemaps(enqueue_strategy='same-hostname')) == {
+        'http://example.com/sitemap_1.xml',
+        'http://example.com/sitemap_2.xml',
+    }
+
+
+async def test_extract_sitemaps_urls_filters_cross_host_and_non_http() -> None:
+    """Cross-host and non-http(s) `Sitemap:` directives in robots.txt are silently filtered."""
+    content = (
+        'User-agent: *\n'
+        'Sitemap: http://example.com/legit.xml\n'
+        'Sitemap: http://other.test/payload.xml\n'
+        'Sitemap: gopher://internal:6379/_PING\n'
+        'Sitemap: ftp://example.com/payload.xml\n'
+    )
+    robots = await RobotsTxtFile.from_content('http://example.com/robots.txt', content)
+    assert robots.get_sitemaps(enqueue_strategy='same-hostname') == ['http://example.com/legit.xml']
+
+
+async def test_get_sitemaps_with_strategy_all_returns_cross_host() -> None:
+    """`enqueue_strategy='all'` disables host filtering but still rejects non-http(s) schemes."""
+    content = (
+        'User-agent: *\n'
+        'Sitemap: http://example.com/legit.xml\n'
+        'Sitemap: http://other.test/payload.xml\n'
+        'Sitemap: gopher://internal:6379/_PING\n'
+        'Sitemap: ftp://example.com/payload.xml\n'
+    )
+    robots = await RobotsTxtFile.from_content('http://example.com/robots.txt', content)
+    assert set(robots.get_sitemaps(enqueue_strategy='all')) == {
+        'http://example.com/legit.xml',
+        'http://other.test/payload.xml',
+    }
+
+
+async def test_get_sitemaps_skips_unparsable_url() -> None:
+    """A `Sitemap:` directive with a URL that cannot be parsed does not affect the other directives."""
+    content = (
+        'User-agent: *\n'
+        'Sitemap: http://example.com/sitemap_1.xml\n'
+        'Sitemap: http://example.com:99999/sitemap.xml\n'
+        'Sitemap: http://example.com/sitemap_2.xml\n'
+    )
+    robots = await RobotsTxtFile.from_content('http://example.com/robots.txt', content)
+    assert robots.get_sitemaps(enqueue_strategy='same-hostname') == [
+        'http://example.com/sitemap_1.xml',
+        'http://example.com/sitemap_2.xml',
+    ]
+
+
+async def test_parse_from_content() -> None:
+    content = """User-agent: *
+        Disallow: *deny_all/
+        crawl-delay: 10
+        User-agent: Googlebot
+        Disallow: *deny_googlebot/"""
+    robots = await RobotsTxtFile.from_content('http://not-exists.com/robots.txt', content)
+    assert robots.is_allowed('http://not-exists.com/something/page.html')
+    assert robots.is_allowed('http://not-exists.com/deny_googlebot/page.html')
+    assert not robots.is_allowed('http://not-exists.com/deny_googlebot/page.html', 'Googlebot')
+    assert not robots.is_allowed('http://not-exists.com/deny_all/page.html')
+
+
+async def test_get_fractional_crawl_delay() -> None:
+    """A fractional `Crawl-delay` value is returned without truncation."""
+    content = 'User-agent: *\nCrawl-delay: 0.5\nDisallow: /private/'
+    robots = await RobotsTxtFile.from_content('http://example.com/robots.txt', content)
+    assert robots.get_crawl_delay() == 0.5
+
+
+@pytest.mark.parametrize(
+    ('robots_url', 'url'),
+    [
+        pytest.param(
+            'https://example.com/robots.txt', 'https://example.com:443/private/page.html', id='https-port-in-url'
+        ),
+        pytest.param(
+            'https://example.com:443/robots.txt', 'https://example.com/private/page.html', id='https-port-in-robots'
+        ),
+        pytest.param('http://example.com/robots.txt', 'http://example.com:80/private/page.html', id='http-port-in-url'),
+    ],
+)
+async def test_default_port_matches_robots_txt_origin(robots_url: str, url: str) -> None:
+    """A URL that spells out the default port follows the robots.txt rules of its origin."""
+    robots = await RobotsTxtFile.from_content(robots_url, 'User-agent: *\nDisallow: /private/')
+    assert not robots.is_allowed(url)
+
+
+async def test_non_default_port_is_another_origin() -> None:
+    """A URL on a non-default port is not covered by the robots.txt of the default port."""
+    robots = await RobotsTxtFile.from_content('https://example.com/robots.txt', 'User-agent: *\nDisallow: /private/')
+    assert robots.is_allowed('https://example.com:8443/private/page.html')
+
+
+async def test_bind_robots_txt_url() -> None:
+    content = 'User-agent: *\nDisallow: /'
+    robots = await RobotsTxtFile.from_content('http://check.com/robots.txt', content)
+    assert not robots.is_allowed('http://check.com/test.html')
+    assert robots.is_allowed('http://othercheck.com/robots.txt')
+
+
+@pytest.mark.parametrize(
+    ('content', 'disallowed_path', 'allowed_path'),
+    [
+        pytest.param(
+            b'# Copyright \xa9 2026\nUser-agent: *\nDisallow: /private/\n',
+            '/private/page.html',
+            '/public/page.html',
+            id='byte-in-comment',
+        ),
+        pytest.param(
+            b'User-agent: *\nDisallow: /men\xfc/\n',
+            '/men%FC/page.html',
+            '/men/page.html',
+            id='byte-in-rule-path',
+        ),
+    ],
+)
+async def test_load_robots_txt_with_non_utf8_bytes(content: bytes, disallowed_path: str, allowed_path: str) -> None:
+    """A byte that is not UTF-8 keeps the rules of the file and the path of the rule it is in."""
+    response = Mock(status_code=200, read=AsyncMock(return_value=content))
+    http_client = Mock(send_request=AsyncMock(return_value=response))
+
+    robots = await RobotsTxtFile.load('https://example.com/robots.txt', http_client)
+
+    assert not robots.is_allowed(f'https://example.com{disallowed_path}')
+    assert robots.is_allowed(f'https://example.com{allowed_path}')
+
+
+PATH_PIECES = ['a', 'b', '/', '-', '_', '~', '%20', '\xe9', '\u4e2d', '*', '$', '?', '=']
+
+ROBOTS_TXT_PATHS = st.lists(st.sampled_from(PATH_PIECES), max_size=8).map(lambda pieces: '/' + ''.join(pieces))
+
+ROBOTS_TXT = st.lists(
+    st.builds(
+        lambda user_agent, rules: '\n'.join([f'User-agent: {user_agent}', *rules]),
+        st.sampled_from(['*', 'crawlee', 'googlebot']),
+        st.lists(st.builds('{}: {}'.format, st.sampled_from(['Allow', 'Disallow', 'disallow']), ROBOTS_TXT_PATHS)),
+    ),
+    max_size=3,
+).map('\n'.join)
+"""robots.txt files made of `User-agent` groups with `Allow` and `Disallow` rules."""
+
+URL_PATHS = st.lists(st.sampled_from([p for p in PATH_PIECES if p not in {'*', '$'}]), max_size=10).map(
+    lambda pieces: '/' + ''.join(pieces)
+)
+
+USER_AGENTS = st.sampled_from(['*', 'crawlee', 'other'])
+
+
+@given(
+    body=st.one_of(st.binary(max_size=300), st.text(max_size=300).map(str.encode)),
+    bom=st.booleans(),
+    path=URL_PATHS,
+)
+async def test_load_robots_txt_from_arbitrary_bytes(*, body: bytes, bom: bool, path: str) -> None:
+    """A robots.txt file of any bytes loads, and its rules, sitemaps, and crawl delay can be read without errors."""
+    content = (b'\xef\xbb\xbf' if bom else b'') + body
+    response = Mock(status_code=200, read=AsyncMock(return_value=content))
+    http_client = Mock(send_request=AsyncMock(return_value=response))
+
+    robots = await RobotsTxtFile.load('https://example.com/robots.txt', http_client)
+
+    assert isinstance(robots.is_allowed(f'https://example.com{path}'), bool)
+    assert all(URL(sitemap).scheme in {'http', 'https'} for sitemap in robots.get_sitemaps(enqueue_strategy='all'))
+    robots.get_crawl_delay()
+
+
+@given(content=ROBOTS_TXT, bom=st.booleans(), path=URL_PATHS, user_agent=USER_AGENTS)
+async def test_loaded_robots_txt_matches_parsed_content(*, content: str, bom: bool, path: str, user_agent: str) -> None:
+    """A robots.txt loaded as UTF-8 bytes, with or without a byte order mark, decides like its parsed text."""
+    response = Mock(status_code=200, read=AsyncMock(return_value=(b'\xef\xbb\xbf' if bom else b'') + content.encode()))
+    http_client = Mock(send_request=AsyncMock(return_value=response))
+    url = f'https://example.com{path}'
+
+    loaded = await RobotsTxtFile.load('https://example.com/robots.txt', http_client)
+    parsed = await RobotsTxtFile.from_content('https://example.com/robots.txt', content)
+
+    assert loaded.is_allowed(url, user_agent) == parsed.is_allowed(url, user_agent)
+
+
+@given(
+    content=ROBOTS_TXT,
+    path=URL_PATHS,
+    user_agent=USER_AGENTS,
+    scheme_and_port=st.sampled_from([('http', 80), ('https', 443)]),
+    port_in_robots_url=st.booleans(),
+)
+async def test_default_port_does_not_change_decision(
+    *, content: str, path: str, user_agent: str, scheme_and_port: tuple[str, int], port_in_robots_url: bool
+) -> None:
+    """A URL gets the same decision with and without its explicit default port."""
+    scheme, port = scheme_and_port
+    robots_host = f'example.com:{port}' if port_in_robots_url else 'example.com'
+    robots = await RobotsTxtFile.from_content(f'{scheme}://{robots_host}/robots.txt', content)
+
+    assert robots.is_allowed(f'{scheme}://example.com{path}', user_agent) == robots.is_allowed(
+        f'{scheme}://example.com:{port}{path}', user_agent
+    )
+
+
+@given(
+    prefix=st.text(alphabet='ab/-_~', max_size=6).map(lambda text: '/' + text),
+    path=st.text(alphabet='ab/-_~', max_size=10).map(lambda text: '/' + text),
+)
+async def test_disallow_rule_blocks_exactly_the_paths_it_prefixes(prefix: str, path: str) -> None:
+    """A single `Disallow` rule blocks a path if and only if the path starts with the rule's value."""
+    robots = await RobotsTxtFile.from_content('https://example.com/robots.txt', f'User-agent: *\nDisallow: {prefix}\n')
+
+    assert robots.is_allowed(f'https://example.com{path}') is not path.startswith(prefix)

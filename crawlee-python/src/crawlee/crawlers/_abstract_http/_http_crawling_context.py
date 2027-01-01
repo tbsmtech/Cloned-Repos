@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, fields
+from typing import Generic
+
+from typing_extensions import Self, TypeVar
+
+from crawlee._types import BasicCrawlingContext, EnqueueLinksFunction, ExtractLinksFunction, PageSnapshot
+from crawlee._utils.docs import docs_group
+from crawlee._utils.html import decode_html_body, get_declared_html_encoding
+from crawlee._utils.http import parse_content_type_media_type
+from crawlee.http_clients import HttpCrawlingResult, HttpResponse
+
+TParseResult = TypeVar('TParseResult')
+TSelectResult = TypeVar('TSelectResult')
+
+_MARKUP_MEDIA_TYPES = frozenset({'text/html', 'text/xml', 'application/xhtml+xml', 'application/xml'})
+
+
+@dataclass(frozen=True)
+@docs_group('Crawling contexts')
+class HttpCrawlingContext(BasicCrawlingContext, HttpCrawlingResult):
+    """The crawling context used by the `AbstractHttpCrawler`."""
+
+    @classmethod
+    def from_basic_crawling_context(cls, context: BasicCrawlingContext, http_response: HttpResponse) -> Self:
+        """Initialize a new instance from an existing `BasicCrawlingContext`."""
+        context_kwargs = {field.name: getattr(context, field.name) for field in fields(context)}
+        return cls(http_response=http_response, **context_kwargs)
+
+    async def get_snapshot(self) -> PageSnapshot:
+        """Get snapshot of crawled page.
+
+        An HTML or XML page is decoded with the charset it declares, or as UTF-8 with undecodable bytes replaced when
+        it declares none. Any other body is kept only if it is valid UTF-8, so a binary body gives a snapshot with no
+        HTML, even when its `Content-Type` declares a charset.
+        """
+        body = await self.http_response.read()
+        content_type = self.http_response.headers.get('content-type')
+        if parse_content_type_media_type(content_type) in _MARKUP_MEDIA_TYPES:
+            encoding = get_declared_html_encoding(body, content_type) or 'utf-8'
+            return PageSnapshot(html=decode_html_body(body, encoding))
+        try:
+            return PageSnapshot(html=body.decode('utf-8'))
+        except UnicodeDecodeError:
+            return PageSnapshot()
+
+
+@dataclass(frozen=True)
+@docs_group('Crawling contexts')
+class ParsedHttpCrawlingContext(HttpCrawlingContext, Generic[TParseResult]):
+    """The crawling context used by `AbstractHttpCrawler`.
+
+    It provides access to key objects as well as utility functions for handling crawling tasks.
+    """
+
+    parsed_content: TParseResult
+    enqueue_links: EnqueueLinksFunction
+    extract_links: ExtractLinksFunction
+
+    @classmethod
+    def from_http_crawling_context(
+        cls,
+        context: HttpCrawlingContext,
+        parsed_content: TParseResult,
+        enqueue_links: EnqueueLinksFunction,
+        extract_links: ExtractLinksFunction,
+    ) -> Self:
+        """Initialize a new instance from an existing `HttpCrawlingContext`."""
+        context_kwargs = {field.name: getattr(context, field.name) for field in fields(context)}
+        return cls(
+            parsed_content=parsed_content, enqueue_links=enqueue_links, extract_links=extract_links, **context_kwargs
+        )
